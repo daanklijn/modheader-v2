@@ -4,6 +4,30 @@
 
 const STATE_KEY = 'state';
 
+// ---------------------------------------------------------------------------
+// Debug logging. Everything is prefixed so it's easy to filter in the service
+// worker console (chrome://extensions → ModHeader → "service worker"). Set
+// DEBUG to false to silence. `log.dump` pretty-prints rule payloads.
+// ---------------------------------------------------------------------------
+const DEBUG = true;
+const t0 = Date.now();
+function stamp() {
+  return `+${String(Date.now() - t0).padStart(5, ' ')}ms`;
+}
+const log = Object.assign(
+  (...a) => DEBUG && console.log('[ModHeader]', stamp(), ...a),
+  {
+    warn: (...a) => DEBUG && console.warn('[ModHeader]', stamp(), ...a),
+    error: (...a) => console.error('[ModHeader]', stamp(), ...a),
+    dump: (label, obj) =>
+      DEBUG && console.log('[ModHeader]', stamp(), label, JSON.stringify(obj, null, 2)),
+  }
+);
+
+log('service worker script evaluated; manifest permissions:',
+  (chrome.runtime.getManifest().permissions || []).join(', '),
+  '| host:', (chrome.runtime.getManifest().host_permissions || []).join(', '));
+
 // Headers that declarativeNetRequest allows the `append` operation on
 // (request side). Cookie is the one we rely on for the Cookies section.
 
@@ -18,6 +42,16 @@ const STATE_KEY = 'state';
 // priority; DNR suppresses modifyHeaders rules whose priority is <= a
 // matching allow rule.
 // ---------------------------------------------------------------------------
+
+// Every declarativeNetRequest resource type. Chrome's crucial default: when a
+// rule's condition omits `resourceTypes`, it matches every type EXCEPT
+// `main_frame` — so a rule with an empty condition never touches top-level page
+// navigations. We therefore set this explicitly whenever the user hasn't
+// restricted resource types, so header rules apply to the page load itself.
+const ALL_RESOURCE_TYPES = [
+  'main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font', 'object',
+  'xmlhttprequest', 'ping', 'csp_report', 'media', 'websocket', 'other',
+];
 
 function escapeRegex(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -61,6 +95,9 @@ function compileCondition(filters) {
   const resEx = [...new Set(res('exclude'))];
   if (resIn.length) cond.resourceTypes = resIn;
   else if (resEx.length) cond.excludedResourceTypes = resEx;
+  // No resource-type filter: match everything, including main_frame, which DNR
+  // would otherwise silently exclude (see ALL_RESOURCE_TYPES above).
+  else cond.resourceTypes = ALL_RESOURCE_TYPES;
 
   const meth = (mode) =>
     active
@@ -145,7 +182,7 @@ function compileProfile(profile, priority) {
       rules.push({
         priority,
         action: { type: 'allow' },
-        condition: { regexFilter: filterPatternToRegex(f) },
+        condition: { regexFilter: filterPatternToRegex(f), resourceTypes: ALL_RESOURCE_TYPES },
       });
     }
   }
@@ -173,25 +210,50 @@ async function isRegexOk(regexFilter) {
 }
 
 async function rebuild() {
+  log('rebuild: START — reading state from storage.local');
   const { [STATE_KEY]: state } = await chrome.storage.local.get(STATE_KEY);
   const dynamicRules = [];
   const sessionRules = [];
   let activeCount = 0;
   let accent = '#4f46e5';
 
-  if (state && Array.isArray(state.profiles)) {
+  if (!state) {
+    log.warn('rebuild: no state in storage yet — open the popup at least once. Clearing rules.');
+  } else if (!Array.isArray(state.profiles)) {
+    log.warn('rebuild: state.profiles is not an array:', typeof state.profiles);
+  } else {
+    log(`rebuild: ${state.profiles.length} profile(s) in storage; activeProfileId =`,
+      state.activeProfileId);
+    log('rebuild: profiles summary:',
+      state.profiles.map((p) => ({
+        id: p.id, name: p.name, badge: p.badge, paused: p.paused,
+        active: p.id === state.activeProfileId,
+      })));
+
     // Only the profile selected in the popup is applied to traffic, and only
     // while it is not paused — resolution is trivially deterministic (R-11.2).
     const profiles = state.profiles.filter(
       (p) => p.id === state.activeProfileId && !p.paused
     );
+    if (profiles.length === 0) {
+      const sel = state.profiles.find((p) => p.id === state.activeProfileId);
+      if (!sel) log.warn('rebuild: activeProfileId matches NO profile — nothing to apply.');
+      else if (sel.paused) log('rebuild: active profile is PAUSED — nothing to apply.');
+    }
 
     for (const p of profiles) {
       const { rules, needsSession, activeRuleCount } = compileProfile(p, p.badge);
       activeCount += activeRuleCount;
+      log(`rebuild: profile "${p.name}" (badge ${p.badge}) compiled to ${rules.length} DNR rule(s); ` +
+        `${activeRuleCount} enabled non-empty source rule(s); needsSession=${needsSession}`);
+      if (activeRuleCount === 0) {
+        log.warn(`rebuild: profile "${p.name}" produced no rules. ` +
+          'Check that at least one rule is enabled AND has a non-empty name, ' +
+          'and that its section checkbox is on.');
+      }
       for (const rule of rules) {
         if (rule.condition.regexFilter && !(await isRegexOk(rule.condition.regexFilter))) {
-          console.warn('ModHeader: unsupported regex skipped:', rule.condition.regexFilter);
+          log.warn('rebuild: unsupported regex skipped:', rule.condition.regexFilter);
           continue;
         }
         (needsSession ? sessionRules : dynamicRules).push(rule);
@@ -204,8 +266,13 @@ async function rebuild() {
   dynamicRules.forEach((r, i) => (r.id = i + 1));
   sessionRules.forEach((r, i) => (r.id = i + 1));
 
+  log(`rebuild: prepared ${dynamicRules.length} dynamic + ${sessionRules.length} session rule(s)`);
+  log.dump('rebuild: dynamicRules payload =', dynamicRules);
+  if (sessionRules.length) log.dump('rebuild: sessionRules payload =', sessionRules);
+
   try {
     const oldDyn = await chrome.declarativeNetRequest.getDynamicRules();
+    log(`rebuild: replacing ${oldDyn.length} existing dynamic rule(s)`);
     await chrome.declarativeNetRequest.updateDynamicRules({
       removeRuleIds: oldDyn.map((r) => r.id),
       addRules: dynamicRules,
@@ -215,8 +282,13 @@ async function rebuild() {
       removeRuleIds: oldSes.map((r) => r.id),
       addRules: sessionRules,
     });
+    const applied = await chrome.declarativeNetRequest.getDynamicRules();
+    log(`rebuild: SUCCESS — getDynamicRules() now returns ${applied.length} rule(s)`);
+    log.dump('rebuild: rules Chrome now holds =', applied);
   } catch (e) {
-    console.error('ModHeader: failed to apply rules', e);
+    log.error('rebuild: FAILED to apply rules —', e && e.message ? e.message : e);
+    log.error('rebuild: the rejected payload was:', JSON.stringify(dynamicRules));
+    if (e && e.stack) log.error('rebuild: stack:', e.stack);
     await chrome.action.setBadgeText({ text: '!' });
     await chrome.action.setBadgeBackgroundColor({ color: '#dc2626' });
     return;
@@ -225,19 +297,56 @@ async function rebuild() {
   // R-11.5: the toolbar button shows how many modifications are active.
   await chrome.action.setBadgeText({ text: activeCount > 0 ? String(activeCount) : '' });
   await chrome.action.setBadgeBackgroundColor({ color: accent });
+  log(`rebuild: DONE — badge set to "${activeCount > 0 ? activeCount : ''}"`);
 }
 
-let rebuildTimer = null;
-function scheduleRebuild() {
-  if (rebuildTimer) clearTimeout(rebuildTimer);
-  rebuildTimer = setTimeout(() => {
-    rebuildTimer = null;
-    rebuild();
-  }, 150);
+// Rebuilds can be requested faster than they finish (e.g. while typing in the
+// popup). Never defer with setTimeout: an MV3 service worker can be terminated
+// before a bare timer fires, silently dropping the rebuild and leaving no rules
+// registered. Instead run immediately — the in-flight chrome.* calls keep the
+// worker alive — and coalesce any requests that arrive mid-run into one more
+// pass. Returning the promise from each listener also holds the worker open.
+let rebuilding = null;
+let rerunRequested = false;
+function scheduleRebuild(reason) {
+  if (rebuilding) {
+    rerunRequested = true;
+    log(`scheduleRebuild(${reason}): a rebuild is in flight — coalescing into a trailing pass`);
+    return rebuilding;
+  }
+  log(`scheduleRebuild(${reason}): starting rebuild`);
+  rebuilding = (async () => {
+    try {
+      do {
+        rerunRequested = false;
+        await rebuild();
+      } while (rerunRequested);
+    } catch (e) {
+      log.error('scheduleRebuild: unexpected error', e && e.stack ? e.stack : e);
+    } finally {
+      rebuilding = null;
+    }
+  })();
+  return rebuilding;
 }
 
-chrome.runtime.onInstalled.addListener(scheduleRebuild);
-chrome.runtime.onStartup.addListener(scheduleRebuild);
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes[STATE_KEY]) scheduleRebuild();
+chrome.runtime.onInstalled.addListener((details) => {
+  log('event: onInstalled —', details.reason);
+  return scheduleRebuild('onInstalled');
 });
+chrome.runtime.onStartup.addListener(() => {
+  log('event: onStartup');
+  return scheduleRebuild('onStartup');
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes[STATE_KEY]) {
+    log('event: storage.local "state" changed');
+    return scheduleRebuild('storageChange');
+  }
+});
+
+// Also reconcile whenever the worker cold-starts for any reason (e.g. after an
+// idle shutdown), not only on the events above — so the live rules can never
+// silently drift from stored state.
+log('service worker top-level: triggering initial reconcile');
+scheduleRebuild('workerStart');

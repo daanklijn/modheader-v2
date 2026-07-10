@@ -100,11 +100,14 @@ function activeProfile() {
 async function loadState() {
   const { state: s } = await chrome.storage.local.get('state');
   if (s && Array.isArray(s.profiles) && s.profiles.length) {
+    console.log('[ModHeader popup] loadState: loaded', s.profiles.length,
+      'profile(s) from storage; activeProfileId =', s.activeProfileId);
     state = s;
     if (!state.profiles.some((p) => p.id === state.activeProfileId)) {
       state.activeProfileId = state.profiles[0].id;
     }
   } else {
+    console.log('[ModHeader popup] loadState: no saved state — creating a default profile');
     const p = newProfile([]);
     state = { profiles: [p], activeProfileId: p.id, railExpanded: false };
     await saveState();
@@ -114,7 +117,16 @@ async function loadState() {
 }
 
 function saveState() {
-  return chrome.storage.local.set({ state });
+  const p = activeProfile();
+  const ruleCount = p
+    ? Object.values(p.sections).reduce((n, s) => n + s.rules.length, 0)
+    : 0;
+  console.log('[ModHeader popup] saveState → storage.local:',
+    `${state.profiles.length} profile(s), active "${p && p.name}" with ${ruleCount} rule(s)`);
+  return chrome.storage.local.set({ state }).then(
+    () => console.log('[ModHeader popup] saveState: storage write committed'),
+    (e) => console.error('[ModHeader popup] saveState: storage write FAILED', e)
+  );
 }
 
 function pushUndo() {
