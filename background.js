@@ -168,10 +168,20 @@ function compileProfile(profile, priority) {
   // URL redirects: the row's name is the match pattern, value the destination.
   for (const r of enabledRules(profile, 'redirect')) {
     if (!r.value) continue;
-    const condition = { ...cond, regexFilter: wildcardToRegex(r.name.trim()) };
-    const redirect = /\\\d/.test(r.value)
+    
+    // Determine if the user is attempting to use regex capture groups
+    const isRegexSub = /\\\d/.test(r.value);
+    
+    // If they are using \1, \2, etc., pass the raw regex. Otherwise, fall back to wildcards.
+    const condition = { 
+      ...cond, 
+      regexFilter: isRegexSub ? r.name.trim() : wildcardToRegex(r.name.trim()) 
+    };
+    
+    const redirect = isRegexSub
       ? { regexSubstitution: r.value }
       : { url: r.value };
+      
     rules.push({ priority, action: { type: 'redirect', redirect }, condition });
   }
 
